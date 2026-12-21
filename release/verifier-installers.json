@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "release_blocked": false,
+  "verifiers": [
+    {
+      "language": "Go",
+      "package": "pipelock-verifier",
+      "version": "candidate tag",
+      "install_source": "candidate source build",
+      "artifact_digest": "computed at run time",
+      "publisher": {
+        "repository": "pipelab-org/pipelock",
+        "workflow": ".github/workflows/release.yaml",
+        "environment": "tagged product release",
+        "source_ref": "candidate tag",
+        "source_commit": "candidate commit"
+      }
+    },
+    {
+      "language": "TypeScript",
+      "package": "@pipelock/verifier-ts",
+      "version": "0.6.23",
+      "install_source": "npm",
+      "artifact_digest": "sha512-X67bjbHbVFip3GSvpuQf/eMiOiQE5txHnntbXZ+LoLV09t0816EQU1KmgVRgLxVz1uzLOB+tRuhrHSeskLp2JQ==",
+      "publisher": {
+        "repository": "pipelab-org/pipelock",
+        "workflow": ".github/workflows/publish-verifiers.yaml",
+        "environment": "verifier-release",
+        "source_ref": "verifier-v0.6.23",
+        "source_commit": "503ce37ecc508224d77ff98c69ad2d7e2dea0a0f"
+      }
+    },
+    {
+      "language": "Rust",
+      "package": "pipelock-verifier-rs",
+      "version": "0.6.23",
+      "install_source": "crates.io",
+      "artifact_digest": "169f98da1db06617309ab4e97afb1a1ba06e76d6c0b6d3bc5caaf3ef22639a7b",
+      "publisher": {
+        "repository": "pipelab-org/pipelock",
+        "workflow": ".github/workflows/publish-verifiers.yaml",
+        "environment": "verifier-release",
+        "source_ref": "verifier-v0.6.23",
+        "source_commit": "503ce37ecc508224d77ff98c69ad2d7e2dea0a0f"
+      }
+    },
+    {
+      "language": "Python",
+      "package": "pipelock-verify",
+      "version": "0.5.0",
+      "install_source": "PyPI",
+      "artifact_digest": "sha256:a47ba643c51c970a457ffb4a505f6675a4ea4c74da74ff93ebf14f87d891a118",
+      "publisher": {
+        "repository": "pipelab-org/pipelock-verify-python",
+        "workflow": ".github/workflows/release.yml",
+        "environment": "pypi",
+        "source_ref": "v0.5.0",
+        "source_commit": "bb16f1c008f4a23dc0ea9d11e6f6816eb578140c"
+      }
+    }
+  ]
+}
