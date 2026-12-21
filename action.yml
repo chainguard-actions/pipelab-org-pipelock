@@ -249,9 +249,12 @@ runs:
           CRITICALS=$(jq '[.findings[] | select(.severity == "critical")] | length' "$REPORT_DIR/audit.json")
           WARNINGS=$(jq '[.findings[] | select(.severity == "warning")] | length' "$REPORT_DIR/audit.json")
 
-          echo "score=${SCORE}" >> "$GITHUB_OUTPUT"
-          echo "findings_count=${FINDINGS}" >> "$GITHUB_OUTPUT"
-          echo "critical_count=${CRITICALS}" >> "$GITHUB_OUTPUT"
+          safe_score=$(printf '%s' "$SCORE" | tr -d '\n\r')
+          safe_findings=$(printf '%s' "$FINDINGS" | tr -d '\n\r')
+          safe_criticals=$(printf '%s' "$CRITICALS" | tr -d '\n\r')
+          echo "score=${safe_score}" >> "$GITHUB_OUTPUT"
+          echo "findings_count=${safe_findings}" >> "$GITHUB_OUTPUT"
+          echo "critical_count=${safe_criticals}" >> "$GITHUB_OUTPUT"
           echo "audit_failed=false" >> "$GITHUB_OUTPUT"
 
           # Emit GitHub annotations for findings with file locations
