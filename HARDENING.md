@@ -1,52 +1,92 @@
 <!-- markdownlint-disable -->
 
-# Hardening Report: luckyPipewrench--pipelock/v3.7.1
+# Hardening Report: pipelab-org--pipelock/v3.7.1
 
 > This file was generated automatically by the hardening agent.
 
-**Policy SHA:** `d636be7e43ef829af6e853da6b3c7566db9f72fe`
+**Policy SHA:** `374911c4be584df24e6da57af2d990570ef0f859`
 
 **Test Policy SHA:** `843adf9e4b8f85d0c08b27b9d0b09dd094b54702`
 
 **Harden Agent Version:** `2`
 
-Action **luckyPipewrench--pipelock/v3.7.1** was hardened automatically. 2 finding(s) were identified and resolved across 2 iteration(s).
+Action **pipelab-org--pipelock/v3.7.1** was hardened automatically. 3 finding(s) were identified and resolved across 1 iteration(s).
 
 ## Findings Fixed
 
 ### github-env-injection (severity: high)
 
-The 'Download Pipelock' step sets VERSION from PIPELOCK_VERSION, which comes from `${{ inputs.version }}`. Apart from stripping a leading 'v', the value is not cleaned before `echo "version=${VERSION}" >> "$GITHUB_OUTPUT"`. The same step also writes `echo "$INSTALL_DIR" >> "$GITHUB_PATH"`. INSTALL_DIR is built from the inherited RUNNER_TEMP env var, which the script reads rather than sets. Neither write is preceded by `printf '%s' ... | tr -d '\n\r'`, so a value containing a newline could inject extra output or path entries.
+'Download Pipelock' step: VERSION comes from inputs.version (through env PIPELOCK_VERSION, with only the leading 'v' stripped). It is written straight to GITHUB_OUTPUT with `echo "version=${VERSION}" >> "$GITHUB_OUTPUT"` and never goes through `printf '%s' ... | tr -d '\n\r'`. If the value contains a newline, extra output keys can be injected. The line above, `echo "$INSTALL_DIR" >> "$GITHUB_PATH"`, also writes to GITHUB_PATH a value built from the inherited RUNNER_TEMP env var, with no sanitization.
 
 Locations:
 
-- `action.yml:176`
-- `action.yml:177`
+- `action.yml:183`
+- `action.yml:182`
 
 ### github-env-injection (severity: high)
 
-The 'Run audit' step sets CONFIG from PIPELOCK_CONFIG, which comes from `${{ inputs.config }}`. It writes the value with `echo "config_path=${CONFIG}" >> "$GITHUB_OUTPUT"` without cleaning it first. A config input containing a newline could add arbitrary step outputs, for example overwriting critical_count or audit_failed, which the 'Check results' gate reads. This could get around the gate. The same step also writes `config_path=${REPORT_DIR}/suggested.yaml`, where REPORT_DIR comes from the inherited RUNNER_TEMP, also without the `printf '%s' | tr -d '\n\r'` step.
+'Run audit' step: CONFIG comes from inputs.config (through env PIPELOCK_CONFIG) and is written to GITHUB_OUTPUT with `echo "config_path=${CONFIG}" >> "$GITHUB_OUTPUT"`. Newlines are not stripped first (no `printf '%s' | tr -d '\n\r'`), so a newline in the value can inject other step outputs, such as audit_failed or critical_count, which the 'Check results' gate reads. `config_path=${REPORT_DIR}/suggested.yaml` is also unsanitized, and REPORT_DIR is built from the inherited RUNNER_TEMP.
 
 Locations:
 
-- `action.yml:281`
-- `action.yml:289`
+- `action.yml:285`
+
+### prior-fix (severity: high)
+
+Carried forward from this version's previous harden, which fixed it; fix it again unless the code no longer has the problem. The previous harden changed action.yml without recording a finding for it, and this analysis reported nothing there. Re-apply its security changes unless the code no longer needs them. The previous patch:
+```diff
+diff --git a/action.yml b/action.yml
+index 544535b..7382c5f 100644
+--- a/action.yml
++++ b/action.yml
+@@ -179,8 +179,10 @@ runs:
+ 
+         tar -xzf "${INSTALL_DIR}/pipelock.tar.gz" -C "$INSTALL_DIR" pipelock
+         chmod +x "${INSTALL_DIR}/pipelock"
+-        echo "$INSTALL_DIR" >> "$GITHUB_PATH"
+-        echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
++        SAFE_INSTALL_DIR="$(printf '%s' "$INSTALL_DIR" | tr -d '\n\r')"
++        SAFE_VERSION="$(printf '%s' "$VERSION" | tr -d '\n\r')"
++        echo "$SAFE_INSTALL_DIR" >> "$GITHUB_PATH"
++        echo "version=${SAFE_VERSION}" >> "$GITHUB_OUTPUT"
+ 
+     - name: Verify binary
+       shell: bash
+@@ -282,15 +284,17 @@ runs:
+ 
+         # Determine config path: user-provided or auto-generate
+         if [ -n "$CONFIG" ]; then
+-          echo "config_path=${CONFIG}" >> "$GITHUB_OUTPUT"
++          SAFE_CONFIG="$(printf '%s' "$CONFIG" | tr -d '\n\r')"
++          echo "config_path=${SAFE_CONFIG}" >> "$GITHUB_OUTPUT"
+         else
+           # The human-readable report this call prints echoes repository file
+           # names verbatim, and the runner treats any stdout line starting with
+           # "::" as a workflow command. The suggested config is written to a
+-          # file, so nothing on stdout is needed.
++          # file, so the console output is discarded.
+           pipelock audit "$DIR" -o "$REPORT_DIR/suggested.yaml" "${EXCLUDE_ARGS[@]}" >/dev/null 2>&1 || true
+           if [ -f "$REPORT_DIR/suggested.yaml" ]; then
+-            echo "config_path=${REPORT_DIR}/suggested.yaml" >> "$GITHUB_OUTPUT"
++            SAFE_REPORT_DIR="$(printf '%s' "$REPORT_DIR" | tr -d '\n\r')"
++            echo "config_path=${SAFE_REPORT_DIR}/suggested.yaml" >> "$GITHUB_OUTPUT"
+           else
+             echo "config_path=" >> "$GITHUB_OUTPUT"
+           fi
+
+```
+
+Locations:
+
+- `action.yml`
 
 ## Iteration Notes
 
 ### Iteration 1
 
-**Fixes applied:** github-env-injection
+**Fixes applied:** github-env-injection, prior-fix
 
 **Notes:**
 
-In action.yml, newlines and carriage returns are now stripped with printf '%s' | tr -d '\n\r' before these values are written: INSTALL_DIR to GITHUB_PATH and VERSION to GITHUB_OUTPUT (Download Pipelock step), plus CONFIG and REPORT_DIR to the config_path output (Run audit step). I didn't touch the rest of the logic, and nothing was run or tested.
-
-### Iteration 2
-
-**Fixes applied:** github-env-injection
-
-**Notes:**
-
-In action.yml's 'Run audit' step, the earlier hardening attempt had left the script broken: the SAFE_REPORT_DIR line was merged into a comment, and part of the generate command was cut off. I restored the comment and the command (`pipelock audit "$DIR" -o "$REPORT_DIR/suggested.yaml" "${EXCLUDE_ARGS[@]}" >/dev/null 2>&1 || true`). I rebuilt the command from the leftover piece (`IR" -o ...`) and the README usage (`pipelock audit <dir> -o pipelock.yaml`), because no original copy of the line survives in the repo. The second line of the comment is also my own wording, since the original text was lost. Inside the `if [ -f ... ]` branch, SAFE_REPORT_DIR is now computed with printf '%s' | tr -d '\n\r' on its own line, and the config_path write to $GITHUB_OUTPUT uses it. Nothing was run to test this.
+action.yml: in 'Download Pipelock', INSTALL_DIR and VERSION now go through printf '%s' | tr -d '\n\r' before being written to GITHUB_PATH and GITHUB_OUTPUT. In 'Run audit', CONFIG and REPORT_DIR are cleaned the same way before config_path is written to GITHUB_OUTPUT. This puts back the security changes from the previous harden. The only part of that patch not reapplied is a one-line comment rewording, which doesn't affect security.
 

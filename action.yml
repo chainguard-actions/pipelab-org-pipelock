@@ -307,7 +307,7 @@ runs:
           # The human-readable report this call prints echoes repository file
           # names verbatim, and the runner treats any stdout line starting with
           # "::" as a workflow command. The suggested config is written to a
-          # file, so the console output is discarded.
+          # file, so nothing on stdout is needed.
           pipelock audit "$DIR" -o "$REPORT_DIR/suggested.yaml" "${EXCLUDE_ARGS[@]}" >/dev/null 2>&1 || true
           if [ -f "$REPORT_DIR/suggested.yaml" ]; then
             SAFE_REPORT_DIR="$(printf '%s' "$REPORT_DIR" | tr -d '\n\r')"
