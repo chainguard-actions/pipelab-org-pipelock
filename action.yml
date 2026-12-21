@@ -1,9 +1,11 @@
 name: 'Pipelock Agent Security Scan'
 description: 'Scan your project for AI agent security risks. Pattern-based detection of credentials and misconfigurations with tailored config generation. See docs for coverage details.'
 author: 'luckyPipewrench'
+
 branding:
   icon: 'shield'
   color: 'green'
+
 inputs:
   version:
     description: 'Pipelock version to use. Defaults to latest release.'
@@ -33,6 +35,7 @@ inputs:
     description: 'Paths to exclude from findings (one per line). Supports globs (*.generated.go) and directory prefixes (vendor/).'
     required: false
     default: ''
+
 outputs:
   score:
     description: 'Risk score (0-100) based on pattern-matched findings. Higher means more issues detected. Not an absolute security rating.'
@@ -49,6 +52,7 @@ outputs:
   audit-failed:
     description: 'Whether the audit command itself failed to run (fail-closed).'
     value: ${{ steps.audit.outputs.audit_failed }}
+
 runs:
   using: 'composite'
   steps:
@@ -192,12 +196,15 @@ runs:
 
         tar -xzf "${INSTALL_DIR}/pipelock.tar.gz" -C "$INSTALL_DIR" pipelock
         chmod +x "${INSTALL_DIR}/pipelock"
-        echo "$INSTALL_DIR" >> "$GITHUB_PATH"
+        safe_install_dir="$(printf '%s' "$INSTALL_DIR" | tr -d '\n\r')"
+        echo "$safe_install_dir" >> "$GITHUB_PATH"
         safe_version="$(printf '%s' "$VERSION" | tr -d '\n\r')"
         echo "version=${safe_version}" >> "$GITHUB_OUTPUT"
+
     - name: Verify binary
       shell: bash
       run: pipelock version
+
     - name: Run audit
       id: audit
       shell: bash
@@ -242,9 +249,12 @@ runs:
           CRITICALS=$(jq '[.findings[] | select(.severity == "critical")] | length' "$REPORT_DIR/audit.json")
           WARNINGS=$(jq '[.findings[] | select(.severity == "warning")] | length' "$REPORT_DIR/audit.json")
 
-          echo "score=${SCORE}" >> "$GITHUB_OUTPUT"
-          echo "findings_count=${FINDINGS}" >> "$GITHUB_OUTPUT"
-          echo "critical_count=${CRITICALS}" >> "$GITHUB_OUTPUT"
+          safe_score="$(printf '%s' "$SCORE" | tr -d '\n\r')"
+          safe_findings="$(printf '%s' "$FINDINGS" | tr -d '\n\r')"
+          safe_criticals="$(printf '%s' "$CRITICALS" | tr -d '\n\r')"
+          echo "score=${safe_score}" >> "$GITHUB_OUTPUT"
+          echo "findings_count=${safe_findings}" >> "$GITHUB_OUTPUT"
+          echo "critical_count=${safe_criticals}" >> "$GITHUB_OUTPUT"
           echo "audit_failed=false" >> "$GITHUB_OUTPUT"
 
           # Emit GitHub annotations for findings with file locations
@@ -303,11 +313,13 @@ runs:
           # file, so nothing on stdout is needed.
           pipelock audit "$DIR" -o "$REPORT_DIR/suggested.yaml" "${EXCLUDE_ARGS[@]}" >/dev/null 2>&1 || true
           if [ -f "$REPORT_DIR/suggested.yaml" ]; then
-            echo "config_path=${REPORT_DIR}/suggested.yaml" >> "$GITHUB_OUTPUT"
+            safe_report_dir="$(printf '%s' "$REPORT_DIR" | tr -d '\n\r')"
+            echo "config_path=${safe_report_dir}/suggested.yaml" >> "$GITHUB_OUTPUT"
           else
             echo "config_path=" >> "$GITHUB_OUTPUT"
           fi
         fi
+
     - name: Validate config
       if: inputs.config != ''
       shell: bash
@@ -322,6 +334,7 @@ runs:
         pipelock check --config "$PIPELOCK_CONFIG" || rc=$?
         echo "::${stop_token}::"
         exit "$rc"
+
     - name: Test scanning coverage
       if: inputs.test-vectors == 'true'
       shell: bash
@@ -333,6 +346,7 @@ runs:
         else
           echo "::notice::Skipping test vectors (no config available)"
         fi
+
     - name: Scan PR diff
       if: inputs.scan-diff == 'true' && github.event_name == 'pull_request'
       shell: bash
@@ -398,13 +412,15 @@ runs:
         else
           echo "No secrets found in diff."
         fi
+
     - name: Upload audit report
       if: always()
-      uses: chainguard-actions/actions-upload-artifact@7d21b863ba4fc97f698d6c451875ee6cf043953a # v7.0.1
+      uses: chainguard-actions/actions-upload-artifact@7d21b863ba4fc97f698d6c451875ee6cf043953a  # v7.0.1
       with:
         name: pipelock-audit-report
         path: ${{ runner.temp }}/pipelock-reports/
         if-no-files-found: ignore
+
     - name: Check results
       if: inputs.fail-on-findings == 'true'
       shell: bash
