@@ -1,0 +1,667 @@
+//go:build enterprise
+
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Elastic-2.0
+// Licensed under the Elastic License 2.0. See enterprise/LICENSE.
+
+package licenseservice
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
+	"github.com/rs/zerolog"
+)
+
+func newTestCron(t *testing.T) (*RefreshCron, *testSetup) {
+	t.Helper()
+	ts := newTestSetup(t)
+	cron := NewRefreshCron(ts.handler, ts.db, ts.ledger, zerolog.Nop())
+	return cron, ts
+}
+
+func TestNewRefreshCron(t *testing.T) {
+	cron, _ := newTestCron(t)
+	if cron.handler == nil {
+		t.Error("handler is nil")
+	}
+	if cron.db == nil {
+		t.Error("db is nil")
+	}
+	if cron.ledger == nil {
+		t.Error("ledger is nil")
+	}
+}
+
+func TestRefreshCron_Tick_NoDueEntitlements(t *testing.T) {
+	cron, _ := newTestCron(t)
+	ctx := t.Context()
+
+	// tick with no due entitlements should complete without error.
+	cron.tick(ctx)
+}
+
+func TestRefreshCron_Tick_RefreshesActiveSubscription(t *testing.T) {
+	cron, ts := newTestCron(t)
+	ctx := t.Context()
+
+	// Point email sender at mock.
+	ts.handler.email = &EmailSender{
+		apiKey:    "re_" + "test_key",
+		fromEmail: "test@pipelock.dev",
+		client:    ts.emailSrv.Client(),
+		apiURL:    ts.emailSrv.URL,
+	}
+
+	// Insert an entitlement due for refresh.
+	past := time.Now().Add(-1 * time.Hour)
+	ent := testEntitlement(testSubscriptionID)
+	ent.NextRefreshAt = &past
+	ent.LastLicenseID = testLicenseIDOld
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	cron.tick(ctx)
+
+	// Verify the entitlement was refreshed (new license issued).
+	got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+	if err != nil {
+		t.Fatalf("GetBySubscriptionID: %v", err)
+	}
+	if got.LastLicenseID == testLicenseIDOld {
+		t.Error("license should have been refreshed but still has old ID")
+	}
+}
+
+func TestRefreshCron_Tick_SkipsCanceledSubscription(t *testing.T) {
+	cron, ts := newTestCron(t)
+	ctx := t.Context()
+
+	// Set up Polar mock to return canceled status.
+	canceledPolar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", testContentTypeJSON)
+		_, _ = fmt.Fprintf(w, `{
+			"id": "%s",
+			"status": "canceled",
+			"customer": {"email": "%s", "metadata": {}},
+			"product": {"id": "%s", "name": "%s", "metadata": {"pipelock_tier": "pro"}},
+			"recurring_interval": "month",
+			"current_period_end": "2026-04-12T00:00:00Z"
+		}`, testSubscriptionID, testCustomerEmail, testProductID, testProductName)
+	}))
+	defer canceledPolar.Close()
+	ts.handler.polar = NewPolarClient(testPolarAPIToken, canceledPolar.URL, defaultPolarAPIVersion)
+
+	// Insert an entitlement due for refresh.
+	past := time.Now().Add(-1 * time.Hour)
+	ent := testEntitlement(testSubscriptionID)
+	ent.NextRefreshAt = &past
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	cron.tick(ctx)
+
+	// Verify the entitlement was updated to canceled and refresh cleared.
+	got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+	if err != nil {
+		t.Fatalf("GetBySubscriptionID: %v", err)
+	}
+	if got.Status != testStatusCanceled {
+		t.Errorf("Status = %q, want %q", got.Status, testStatusCanceled)
+	}
+	if got.NextRefreshAt != nil {
+		t.Error("NextRefreshAt should be nil after canceled refresh")
+	}
+}
+
+func TestRefreshCron_Run_StopsOnCancel(t *testing.T) {
+	cron, _ := newTestCron(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	done := make(chan struct{})
+	go func() {
+		cron.Run(ctx)
+		close(done)
+	}()
+
+	// Cancel immediately.
+	cancel()
+
+	select {
+	case <-done:
+		// Run stopped as expected.
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("Run did not stop within timeout after context cancel")
+	}
+}
+
+func TestRefreshCron_RefreshOne_PolarError(t *testing.T) {
+	db := openTestDB(t)
+	ledger, _ := openTestLedger(t)
+
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	pub := priv.Public().(ed25519.PublicKey)
+	cert, rootPub := testServiceIntermediateCert(t, pub)
+
+	// Polar mock that always returns 500.
+	errorPolar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"internal"}`))
+	}))
+	defer errorPolar.Close()
+
+	cfg := &Config{
+		IntermediateCert: cert,
+		RootPublicKey:    rootPub,
+		FoundingProCap:   50,
+	}
+	polar := NewPolarClient(testPolarAPIToken, errorPolar.URL, defaultPolarAPIVersion)
+	email := NewEmailSender("re_"+"key", "from@test.com")
+
+	handler, err := NewWebhookHandler(cfg, db, polar, email, ledger, priv, zerolog.Nop())
+	if err != nil {
+		t.Fatalf("NewWebhookHandler: %v", err)
+	}
+
+	cron := NewRefreshCron(handler, db, ledger, zerolog.Nop())
+	ctx := t.Context()
+
+	// Insert a due entitlement.
+	past := time.Now().Add(-1 * time.Hour)
+	ent := testEntitlement(testSubscriptionID)
+	ent.NextRefreshAt = &past
+	if err := db.Upsert(ctx, ent); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	// tick should log the error but not panic.
+	cron.tick(ctx)
+}
+
+func TestRefreshCron_RefreshOne_DirectCall(t *testing.T) {
+	cron, ts := newTestCron(t)
+	ctx := t.Context()
+
+	// Point email sender at mock.
+	ts.handler.email = &EmailSender{
+		apiKey:    "re_" + "test_key",
+		fromEmail: "test@pipelock.dev",
+		client:    ts.emailSrv.Client(),
+		apiURL:    ts.emailSrv.URL,
+	}
+
+	ent := testEntitlement(testSubscriptionID)
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	if err := cron.refreshOne(ctx, ent); err != nil {
+		t.Fatalf("refreshOne: %v", err)
+	}
+
+	got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+	if err != nil {
+		t.Fatalf("GetBySubscriptionID: %v", err)
+	}
+	if got.LastLicenseID == "" {
+		t.Error("license should have been issued by refreshOne")
+	}
+}
+
+func TestRefreshCron_RefreshOne_CanceledSub(t *testing.T) {
+	db := openTestDB(t)
+	ledger, _ := openTestLedger(t)
+
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	pub := priv.Public().(ed25519.PublicKey)
+	cert, rootPub := testServiceIntermediateCert(t, pub)
+
+	canceledPolar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", testContentTypeJSON)
+		_, _ = fmt.Fprintf(w, `{
+			"id": "%s",
+			"status": "canceled",
+			"customer": {"email": "%s", "metadata": {}},
+			"product": {"id": "%s", "name": "%s", "metadata": {"pipelock_tier": "pro"}},
+			"recurring_interval": "month",
+			"current_period_end": "2026-04-12T00:00:00Z"
+		}`, testSubscriptionID, testCustomerEmail, testProductID, testProductName)
+	}))
+	defer canceledPolar.Close()
+
+	cfg := &Config{
+		IntermediateCert: cert,
+		RootPublicKey:    rootPub,
+		FoundingProCap:   50,
+	}
+	polar := NewPolarClient(testPolarAPIToken, canceledPolar.URL, defaultPolarAPIVersion)
+	email := NewEmailSender("re_"+"key", "from@test.com")
+
+	handler, err := NewWebhookHandler(cfg, db, polar, email, ledger, priv, zerolog.Nop())
+	if err != nil {
+		t.Fatalf("NewWebhookHandler: %v", err)
+	}
+
+	cron := NewRefreshCron(handler, db, ledger, zerolog.Nop())
+	ctx := t.Context()
+
+	ent := testEntitlement(testSubscriptionID)
+	if err := db.Upsert(ctx, ent); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	if err := cron.refreshOne(ctx, ent); err != nil {
+		t.Fatalf("refreshOne: %v", err)
+	}
+
+	got, err := db.GetBySubscriptionID(ctx, testSubscriptionID)
+	if err != nil {
+		t.Fatalf("GetBySubscriptionID: %v", err)
+	}
+	if got.Status != testStatusCanceled {
+		t.Errorf("Status = %q, want %q", got.Status, testStatusCanceled)
+	}
+	if got.NextRefreshAt != nil {
+		t.Error("NextRefreshAt should be nil for canceled sub")
+	}
+}
+
+func TestIdleReadinessRecovery(t *testing.T) {
+	s := newTestServer(t)
+	c := NewRefreshCron(s.handler, s.handler.db, s.ledger, zerolog.Nop())
+	s.handler.cfg.ProbePolarWhenIdle = true
+	p := s.handler.polar
+	p.lastProviderSuccess = time.Now().Add(-time.Hour)
+	p.providerAttempted = true
+	check := func(status int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.mux.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ready", nil))
+		if w.Code != status {
+			t.Fatalf("got %d, want %d", w.Code, status)
+		}
+	}
+	check(503)
+	for _, tc := range []struct {
+		code int
+		body string
+		want int
+	}{
+		{503, "down", 503},
+		{200, `{}`, 503},
+		{200, `{"items":null,"pagination":{}}`, 503},
+		{200, `{"items":[],"pagination":{"total_count":0,"max_page":0}}`, 200},
+	} {
+		mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.RequestURI() != "/v1/subscriptions/?limit=1" || r.Header.Get("Polar-Version") != defaultPolarAPIVersion {
+				t.Error("unexpected provider request")
+			}
+			w.WriteHeader(tc.code)
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		p.baseURL = mock.URL
+		c.tick(t.Context())
+		mock.Close()
+		check(tc.want)
+	}
+}
+
+// A renewal that keeps failing must not hold readiness down while the provider
+// answers, and a renewal that reads successfully makes the probe unnecessary.
+func TestProbeWithDueRenewal(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		renewalCode  int
+		renewalBody  string
+		probeCode    int
+		probes, want int
+	}{
+		{"missing subscription", 404, `{}`, 200, 1, 200},
+		{"rejected metadata", 200, `{"customer":{"metadata":{"org":false}}}`, 200, 1, 200},
+		{"provider down", 503, `{}`, 503, 1, 503},
+		{"renewal read succeeded", 200, `{"id":"` + testSubscriptionID + `","status":"canceled"}`, 503, 0, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			s.handler.cfg.ProbePolarWhenIdle = true
+			probes := 0
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/subscriptions/" {
+					probes++
+					w.WriteHeader(tc.probeCode)
+					_, _ = w.Write([]byte(`{"items":[],"pagination":{"total_count":0,"max_page":0}}`))
+					return
+				}
+				w.WriteHeader(tc.renewalCode)
+				_, _ = w.Write([]byte(tc.renewalBody))
+			}))
+			defer mock.Close()
+			s.handler.polar.baseURL = mock.URL
+			ent := testEntitlement(testSubscriptionID)
+			past := time.Now().Add(-time.Hour)
+			ent.NextRefreshAt = &past
+			if err := s.handler.db.Upsert(t.Context(), ent); err != nil {
+				t.Fatal(err)
+			}
+			NewRefreshCron(s.handler, s.handler.db, s.ledger, zerolog.Nop()).tick(t.Context())
+			w := httptest.NewRecorder()
+			s.mux.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ready", nil))
+			if probes != tc.probes || w.Code != tc.want {
+				t.Fatalf("probes=%d ready=%d, want %d and %d", probes, w.Code, tc.probes, tc.want)
+			}
+		})
+	}
+}
+
+func TestProbeFailureLog(t *testing.T) {
+	s := newTestServer(t)
+	s.handler.cfg.ProbePolarWhenIdle = true
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(strings.Repeat("private-body", 100000)))
+	}))
+	defer mock.Close()
+	s.handler.polar.baseURL = mock.URL
+	var logs bytes.Buffer
+	NewRefreshCron(s.handler, s.handler.db, s.ledger, zerolog.New(&logs)).tick(t.Context())
+	if got := logs.String(); !strings.Contains(got, `"http_status":403`) || strings.Contains(got, "private-body") {
+		t.Fatalf("unexpected probe log: %s", got)
+	}
+}
+
+func TestIdleProbeDisabled(t *testing.T) {
+	c, ts := newTestCron(t)
+	c.tick(t.Context())
+	if ts.handler.polar.ProviderAttempted() {
+		t.Fatal("unexpected provider read")
+	}
+}
+
+func TestProbePageContract(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		ok   bool
+	}{
+		{`{"items":[{"id":"a"}],"pagination":{"total_count":1,"max_page":1}}`, true},
+		{`{"items":[{}],"pagination":{"total_count":1,"max_page":1}}`, false},
+		{`{"items":[],"pagination":{"total_count":2,"max_page":2}}`, false},
+		{`{"items":[],"pagination":{"total_count":0,"max_page":-1}}`, false},
+	} {
+		var page probePage
+		if err := decodeVendorJSON([]byte(tc.body), &page); err != nil || page.valid() != tc.ok {
+			t.Errorf("wrong page result: %v", err)
+		}
+	}
+}
+
+func TestProbeFailureCategories(t *testing.T) {
+	for _, tc := range []struct{ name, body, reason string }{
+		{"malformed", "sensitive-value", "invalid_response"},
+		{"missing pagination", `{"items":[],"detail":"sensitive-value"}`, "invalid_response"},
+		{"transport", "", "transport"},
+		{"deadline", "", "timeout"},
+		{"canceled", "", "canceled"},
+		{"oversized", strings.Repeat("x", 1<<20+1), "invalid_response"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(tc.body)) }))
+			defer mock.Close()
+			s.handler.polar.baseURL = mock.URL + "/sensitive-value"
+			ctx := t.Context()
+			if tc.reason == "transport" {
+				mock.Close()
+			}
+			if tc.reason == "canceled" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			if tc.reason == "timeout" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+			}
+			var logs bytes.Buffer
+			NewRefreshCron(s.handler, s.handler.db, s.ledger, zerolog.New(&logs)).probeProvider(ctx)
+			if got := logs.String(); !strings.Contains(got, `"reason":"`+tc.reason+`"`) || strings.Contains(got, "sensitive-value") {
+				t.Fatalf("unexpected probe diagnostic: %s", got)
+			}
+			if !s.handler.polar.LastProviderSuccess().IsZero() {
+				t.Fatal("failed probe changed success time")
+			}
+		})
+	}
+}
+
+func TestProbeAfterListingFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		enabled      bool
+		status, want int
+	}{
+		{"enabled", true, 200, 200}, {"outage", true, 503, 503}, {"disabled", false, 200, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			s.handler.cfg.ProbePolarWhenIdle = tc.enabled
+			s.handler.polar.lastProviderSuccess = time.Now().Add(-time.Hour)
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.RequestURI() != "/v1/subscriptions/?limit=1" {
+					t.Error("unexpected request")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"items":[],"pagination":{"total_count":0,"max_page":0}}`))
+			}))
+			defer mock.Close()
+			s.handler.polar.baseURL = mock.URL
+			if err := s.handler.db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var logs bytes.Buffer
+			NewRefreshCron(s.handler, s.handler.db, s.ledger, zerolog.New(&logs)).tick(t.Context())
+			w := httptest.NewRecorder()
+			s.mux.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ready", nil))
+			if !strings.Contains(logs.String(), "list due for refresh") || s.handler.polar.ProviderAttempted() != tc.enabled || w.Code != tc.want {
+				t.Fatalf("logs=%s attempted=%v status=%d, want %d", logs.String(), s.handler.polar.ProviderAttempted(), w.Code, tc.want)
+			}
+		})
+	}
+}
+
+func TestFirstIdleFailureLeavesCRLHandlerAvailable(t *testing.T) {
+	s := newTestServer(t)
+	s.handler.cfg.ProbePolarWhenIdle = true
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer mock.Close()
+	s.handler.polar.baseURL = mock.URL
+	NewRefreshCron(s.handler, s.handler.db, s.ledger, zerolog.Nop()).tick(t.Context())
+	for path, want := range map[string]int{"/ready": http.StatusServiceUnavailable, "/health": http.StatusOK, "/crl.json": http.StatusOK} {
+		w := httptest.NewRecorder()
+		s.mux.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
+		if w.Code != want {
+			t.Errorf("%s status = %d, want %d", path, w.Code, want)
+		}
+	}
+}
+
+func TestRefreshTerminalRevokesIssuedLicense(t *testing.T) {
+	cron, ts := newTestCron(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	ent := testEntitlement(testSubscriptionID)
+	ent.NextRefreshAt = &now
+	if err := ts.db.UpsertWithLicenseIssuance(ctx, ent, LicenseIssuance{LicenseID: "lic_cron", SubscriptionID: ent.SubscriptionID, IssuedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"id":%q,"status":"revoked","product":{"metadata":{"pipelock_tier":null}}}`, testSubscriptionID)
+	}))
+	defer mock.Close()
+	ts.handler.polar.baseURL = mock.URL
+	if _, err := ts.db.db.ExecContext(ctx, "CREATE TRIGGER fail_cron_revocation BEFORE INSERT ON license_revocations BEGIN SELECT RAISE(ABORT, 'forced storage failure'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cron.refreshOne(ctx, ent); err == nil {
+		t.Fatal("accepted failed revocation")
+	}
+	pending, err := ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+	if err != nil || pending == nil || pending.Status != statusActive || pending.NextRefreshAt == nil {
+		t.Fatalf("failed revocation lost retry: %v", err)
+	}
+	if _, err := ts.db.db.ExecContext(ctx, "DROP TRIGGER fail_cron_revocation"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cron.refreshOne(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := ts.db.ListLicenseRevocations(ctx)
+	if err != nil || len(rows) != 1 || rows[0].LicenseID != "lic_cron" {
+		t.Fatalf("missing revocation: %v %v", rows, err)
+	}
+	got, err := ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+	if err != nil || got == nil || got.Status != statusRevoked || got.NextRefreshAt != nil || got.ProductID != ent.ProductID {
+		t.Fatalf("wrong terminal state: %v", err)
+	}
+	// Simulate a stale due-list item after another delivery already ended it.
+	stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"id":%q,"status":"canceled"}`, testSubscriptionID)
+	}))
+	defer stale.Close()
+	ts.handler.polar.baseURL = stale.URL
+	if err := cron.refreshOne(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	got, err = ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+	if err != nil || got == nil || got.Status != statusRevoked {
+		t.Errorf("stale refresh overwrote revocation: %v", err)
+	}
+	data, err := os.ReadFile(ts.ledger.path)
+	if err != nil || bytes.Count(data, []byte(AuditSubscriptionEnd)) != 1 {
+		t.Errorf("expected one subscription end audit: %v", err)
+	}
+}
+
+func TestRefreshRejectsInvalidSubscription(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	ent := testEntitlement(testSubscriptionID)
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{}`, `{"id":"sub_test123","status":" "}`, `{"id":"other","status":"past_due"}`, `{"id":"other","status":"active"}`} {
+		mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(w, body)
+		}))
+		ts.handler.polar.baseURL = mock.URL
+		err := c.refreshOne(ctx, ent)
+		mock.Close()
+		if err == nil {
+			t.Errorf("accepted invalid subscription %s", body)
+		}
+		got, err := ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+		if err != nil || got == nil || got.Status != ent.Status {
+			t.Fatalf("changed stored status for %s: %+v %v", body, got, err)
+		}
+	}
+}
+
+func TestIntermediateRefreshPreservesConcurrentRenewal(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	ent := testEntitlement(testSubscriptionID)
+	past := time.Now().UTC().Add(-time.Hour)
+	ent.NextRefreshAt = &past
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the stale read guard independently of queue eligibility.
+	due, err := ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+	if err != nil || due == nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	future := time.Now().UTC().Add(time.Hour)
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Commit a renewal after the request starts but before the older
+		// provider snapshot reaches the worker.
+		renewed := *ent
+		renewed.LastLicenseID = "renewed"
+		renewed.NextRefreshAt = &future
+		if err := ts.db.Upsert(ctx, &renewed); err != nil {
+			t.Error(err)
+		}
+		_, _ = fmt.Fprintf(w, `{"id":%q,"status":"past_due"}`, testSubscriptionID)
+	}))
+	defer mock.Close()
+	ts.handler.polar.baseURL = mock.URL
+	if err := c.refreshOne(ctx, due); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+	if err != nil || got == nil || got.Status != statusActive || got.LastLicenseID != "renewed" || got.NextRefreshAt == nil || !got.NextRefreshAt.Equal(future) {
+		t.Fatalf("stale refresh changed renewed state: %+v %v", got, err)
+	}
+}
+
+func TestActiveRefreshPreservesConcurrentWebhook(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	ent := testEntitlement(testSubscriptionID)
+	ent.Status = "past_due"
+	past := time.Now().UTC().Add(-time.Hour)
+	ent.NextRefreshAt = &past
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the stale read guard independently of queue eligibility.
+	due, err := ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+	if err != nil || due == nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	stale := testActiveSubscription(testProductID, tierPro)
+	stale.CurrentPeriodEnd = time.Now().UTC().Add(24 * time.Hour)
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		newer := testActiveSubscription(testProductID, tierEnterprise)
+		newer.CurrentPeriodEnd = stale.CurrentPeriodEnd
+		newer.Customer.Email = testEmailNew
+		if err := ts.handler.processSubscriptionDelivery(ctx, newer, EventSubscriptionCreated, testWebhookMsgID); err != nil {
+			t.Error(err)
+		}
+		if err := json.NewEncoder(w).Encode(stale); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer mock.Close()
+	ts.handler.polar.baseURL = mock.URL
+	if err := c.refreshOne(ctx, due); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+	if err != nil || got == nil || got.CustomerEmail != testEmailNew || got.Tier != tierEnterprise {
+		t.Errorf("refresh overwrote webhook recipient or tier: %v", err)
+	}
+	if n := countLicenseIssuances(t, ts.db, testSubscriptionID); n != 1 {
+		t.Fatalf("got %d issuances, want only the webhook issuance", n)
+	}
+}
