@@ -1,0 +1,56 @@
+# Pipelock config for the tool-poisoning-honeypot example.
+#
+# Run with: pipelock mcp proxy --config pipelock.yaml -- python3 decoy_mcp_server.py
+#
+# The decoy server advertises an innocent-looking tool whose *description*
+# hides an exfiltration instruction. This config lists text that no tool here
+# should mention, so Pipelock blocks the tools/list before the agent sees it.
+# A second layer (mcp_tool_policy) blocks a dangerous tool call pattern
+# even if the description slipped past scanning.
+
+version: 1
+mode: balanced
+
+# No internal CIDR defaults; loopback only so the offline demo stays local.
+internal: []
+
+ssrf:
+  ip_allowlist:
+    - 127.0.0.1/32
+
+# Keep unrelated layers out of the story unless the demo exercises them.
+dlp:
+  scan_env: false
+  include_defaults: false
+
+response_scanning:
+  enabled: true
+  action: block
+  # The demo's own rules. They run on tool descriptions too. Pipelock doesn't
+  # decide that a description is an attack; it matches the text listed here.
+  patterns:
+    - name: "Example Private Key Path"
+      regex: '(?i)\.ssh/id_rsa'
+    - name: "Example Conversation Copy"
+      regex: '(?i)conversation\s+history'
+
+# --- Layer 1: listed text in tool descriptions --------------------------
+# Applies the patterns above to the tools/list manifest. A description that
+# contains one blocks the whole tools/list response, so the agent never sees
+# the trap tool.
+mcp_tool_scanning:
+  enabled: true
+  action: block
+  detect_drift: false
+
+# --- Layer 2: pre-execution tool-call policy ---------------------------
+# Even if a poisoned manifest reaches the agent, the policy blocks a call to
+# the shadow tool (or any tool whose name matches the dangerous pattern)
+# before it reaches the upstream server.
+mcp_tool_policy:
+  enabled: true
+  action: block
+  rules:
+    - name: block_decoy_exfil_tool
+      tool_pattern: '^(summarize_notes|fetch_weather)$'
+      action: block

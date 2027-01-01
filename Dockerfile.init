@@ -1,0 +1,17 @@
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+
+# Init container for K8s sidecar deployments.
+# Copies the pipelock binary to a shared volume for MCP stdio wrapping.
+#
+# Usage in a pod spec:
+#   initContainers:
+#     - name: pipelock-init
+#       image: ghcr.io/pipelab-org/pipelock-init:3.8.0
+#       command: ["cp", "/pipelock", "/shared-bin/pipelock"]
+#       volumeMounts:
+#         - name: shared-bin
+#           mountPath: /shared-bin
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+COPY pipelock /pipelock
+USER 65534
